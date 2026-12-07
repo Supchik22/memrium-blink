@@ -1,0 +1,21 @@
+[package]
+name = "memrium-blink"
+version = "0.1.0"
+edition = "2021"
+description = "Memrium Blink: a camera app with hand-gesture reactions, background blur, studio light, noise reduction and FSR upscaling, on the graphics card."
+license = "MIT"
+repository = "https://github.com/Supchik22/memrium-blink"
+
+[[bin]]
+name = "memrium_blink"
+path = "src/main.rs"
+
+[dependencies]
+chebrium = { git = "https://github.com/Supchik22/chebrium" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico"] }
+zbus = "5"
+libc = "0.2"
+# the screen-sharing portal feeds a PipeWire stream
+pipewire = "0.9"
+# hand landmarks for Blink's gesture effects: a pure-Rust ONNX runtime, no native library
+tract-onnx = "0.21"
