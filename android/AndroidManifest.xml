@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Memrium Blink on the phone: a camera of its own, apart from the launcher (see ../BLINK-ANDROID.md) -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="ua.memrium.blink"
+    android:versionCode="1"
+    android:versionName="0.1">
+
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="true" />
+
+    <application
+        android:label="Blink"
+        android:icon="@drawable/blink"
+        android:hasCode="true"
+        android:theme="@style/Blink">
+        <!-- portrait only: turning the phone turns the icons, and the camera never restarts for it -->
+        <activity
+            android:name="ua.memrium.blink.BlinkActivity"
+            android:exported="true"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|smallestScreenSize|uiMode|density"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
