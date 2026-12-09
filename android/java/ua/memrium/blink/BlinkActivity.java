@@ -15,6 +15,7 @@ import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.YuvImage;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
@@ -78,6 +79,9 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
@@ -104,8 +108,15 @@ public class BlinkActivity extends Activity {
     /** One shot on its way from the shutter to the gallery. */
     private static final class Shot {
         long time;
-        boolean front, mirror, screenLit, metered;
+        boolean front, mirror, screenLit, metered, lamp;
         int format, turn;
+        // a burst: the core's handle, the frames asked for and what came of them (on the merge thread), the plan
+        long burst;
+        int w, h, expected, got, lost;
+        boolean handed, manual;
+        long exposure;
+        int iso;
+        float gain = 1;
     }
 
     /** A setting of the panel: brightness, warmth or focus. */
@@ -166,6 +177,15 @@ public class BlinkActivity extends Activity {
     private volatile boolean hasFlash, canWarm, canFocus;
     private volatile float minFocus, zoom = 1, zoomLo = 1, zoomHi = 1, startZoom = 1;
     private boolean repeatQueued;
+    // the burst path: full-size frames without the camera's own noise reduction and sharpening, merged by the core
+    private ImageReader yuv;
+    private Size yuvSize;
+    private long yuvFrame;
+    private boolean yuvFailed, fullFailed, heicOk;
+    private HandlerThread mergeThread, developThread;
+    private Handler mh, dh;
+    private final ConcurrentLinkedQueue<Shot> bursts = new ConcurrentLinkedQueue<>();
+    private volatile long lastExposure = 33_000_000L;
 
     // what the camera last said about the scene
     private volatile Integer lastAe;
@@ -202,6 +222,13 @@ public class BlinkActivity extends Activity {
         cams = getSystemService(CameraManager.class);
         sound = new MediaActionSound();
         sound.load(MediaActionSound.SHUTTER_CLICK);
+        mergeThread = new HandlerThread("merge");
+        mergeThread.start();
+        mh = new Handler(mergeThread.getLooper());
+        developThread = new HandlerThread("develop");
+        developThread.start();
+        dh = new Handler(developThread.getLooper());
+        dh.post(() -> heicOk = Heic.possible());
         Window w = getWindow();
         // the window reaches under the bars; place() keeps the controls clear of them
         w.setDecorFitsSystemWindows(false);
@@ -572,7 +599,24 @@ public class BlinkActivity extends Activity {
             stillFormat = ImageFormat.JPEG;
             stillSize = fourThree(map.getOutputSizes(ImageFormat.JPEG), Integer.MAX_VALUE);
         }
-        Log.i(TAG, "camera " + id + " preview " + previewSize + " still " + stillSize + (stillFormat == ImageFormat.HEIC ? " HEIC" : " JPEG"));
+        yuvSize = null;
+        if (Merge.READY && !yuvFailed) {
+            // the sensor's whole picture is among the "high resolution" sizes (slower than 20 frames a second)
+            Size[] normal = map.getOutputSizes(ImageFormat.YUV_420_888);
+            Size[] high = fullFailed ? null : map.getHighResolutionOutputSizes(ImageFormat.YUV_420_888);
+            List<Size> both = new ArrayList<>();
+            if (normal != null) both.addAll(Arrays.asList(normal));
+            if (high != null) both.addAll(Arrays.asList(high));
+            Size[] all = both.toArray(new Size[0]);
+            if (all.length > 0) {
+                Size y = fourThree(all, Integer.MAX_VALUE);
+                if (y.getWidth() % 4 == 0 && y.getHeight() % 4 == 0) {
+                    yuvSize = y;
+                    yuvFrame = map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, y);
+                }
+            }
+        }
+        Log.i(TAG, "camera " + id + " preview " + previewSize + (yuvSize != null ? " burst " + yuvSize + " (" + yuvFrame / 1000000 + " ms a frame)" : " still " + stillSize + (stillFormat == ImageFormat.HEIC ? " HEIC" : " JPEG")));
 
         Boolean flash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
         hasFlash = flash != null && flash;
@@ -610,14 +654,14 @@ public class BlinkActivity extends Activity {
         if (surfaceReady && surfaceW == previewSize.getWidth() && surfaceH == previewSize.getHeight()) maybeOpen();
     }
 
-    /** The largest 4:3 size, no more than `most` pixels; the largest of any shape when none is 4:3. */
+    /** The largest 4:3 size (within 2 %: 4080 by 3072 is one), no more than `most` pixels; the largest of any shape when none is 4:3. */
     private static Size fourThree(Size[] sizes, int most) {
         Size best = null, any = null;
         for (Size s : sizes) {
             long px = (long) s.getWidth() * s.getHeight();
             if (px > most) continue;
             if (any == null || px > (long) any.getWidth() * any.getHeight()) any = s;
-            if (Math.abs(s.getWidth() * 3 - s.getHeight() * 4) <= 8 && (best == null || px > (long) best.getWidth() * best.getHeight())) best = s;
+            if (Math.abs(s.getWidth() * 3 - s.getHeight() * 4) <= s.getWidth() * 3 / 50 && (best == null || px > (long) best.getWidth() * best.getHeight())) best = s;
         }
         if (best != null) return best;
         return any != null ? any : sizes[0];
@@ -669,9 +713,17 @@ public class BlinkActivity extends Activity {
         CameraDevice d = device;
         if (d == null) return;
         Surface surface = view.getHolder().getSurface();
-        still = ImageReader.newInstance(stillSize.getWidth(), stillSize.getHeight(), stillFormat, 3);
-        still.setOnImageAvailableListener(this::arrived, bg);
-        List<OutputConfiguration> outs = Arrays.asList(new OutputConfiguration(surface), new OutputConfiguration(still.getSurface()));
+        List<OutputConfiguration> outs;
+        final boolean merging = yuvSize != null;
+        if (merging) {
+            yuv = ImageReader.newInstance(yuvSize.getWidth(), yuvSize.getHeight(), ImageFormat.YUV_420_888, 3);
+            yuv.setOnImageAvailableListener(this::onFrame, mh);
+            outs = Arrays.asList(new OutputConfiguration(surface), new OutputConfiguration(yuv.getSurface()));
+        } else {
+            still = ImageReader.newInstance(stillSize.getWidth(), stillSize.getHeight(), stillFormat, 3);
+            still.setOnImageAvailableListener(this::arrived, bg);
+            outs = Arrays.asList(new OutputConfiguration(surface), new OutputConfiguration(still.getSurface()));
+        }
         SessionConfiguration config = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, onBg,
                 new CameraCaptureSession.StateCallback() {
                     @Override
@@ -683,7 +735,18 @@ public class BlinkActivity extends Activity {
 
                     @Override
                     public void onConfigureFailed(CameraCaptureSession s) {
-                        if (stillFormat == ImageFormat.HEIC) {
+                        if (merging) {
+                            // the camera will not give such frames beside the viewfinder: smaller ones, else one frame
+                            // a shot as before
+                            Log.w(TAG, "burst session refused at " + yuvSize);
+                            if (!fullFailed) fullFailed = true;
+                            else yuvFailed = true;
+                            ui.post(() -> {
+                                closeCamera();
+                                choose();
+                                maybeOpen();
+                            });
+                        } else if (stillFormat == ImageFormat.HEIC) {
                             // HEIC is offered but this pair of streams is not: JPEG it is
                             Log.w(TAG, "HEIC session refused; JPEG instead");
                             heicFailed = true;
@@ -789,6 +852,8 @@ public class BlinkActivity extends Activity {
             lastAe = ae;
             Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY);
             if (iso != null) lastIso = iso;
+            Long exp = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            if (exp != null && phase == 0) lastExposure = exp;
             Integer awb = r.get(CaptureResult.CONTROL_AWB_MODE);
             if (awb != null && awb == CameraMetadata.CONTROL_AWB_MODE_AUTO) {
                 RggbChannelVector g = r.get(CaptureResult.COLOR_CORRECTION_GAINS);
@@ -824,6 +889,17 @@ public class BlinkActivity extends Activity {
                 still.close();
                 still = null;
             }
+            if (yuv != null) {
+                yuv.close();
+                yuv = null;
+            }
+            // a burst cut short is developed from what came
+            mh.post(() -> {
+                for (Shot b : bursts) {
+                    b.lost = b.expected - b.got;
+                    check(b);
+                }
+            });
         };
         if (bg != null) bg.post(close);
         else close.run();
@@ -1102,7 +1178,7 @@ public class BlinkActivity extends Activity {
 
     private void fire() {
         CameraCaptureSession s = session;
-        if (s == null || device == null || still == null || bg == null) return;
+        if (s == null || device == null || (still == null && yuv == null) || bg == null) return;
         shutter.press();
         shutter.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
         AudioManager audio = getSystemService(AudioManager.class);
@@ -1123,6 +1199,7 @@ public class BlinkActivity extends Activity {
         boolean lamp = !front && hasFlash && (flashMode == 2 || flashMode == 1 && ae != null && ae == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED);
         // the front has no lamp: in the dark the screen itself lights the face
         shot.screenLit = front && (flashMode == 2 || flashMode == 1 && lastIso >= 1000);
+        shot.lamp = lamp;
         shot.metered = lamp || shot.screenLit;
         if (shot.screenLit) screenLight(true);
         if (shot.metered) {
@@ -1184,6 +1261,10 @@ public class BlinkActivity extends Activity {
     }
 
     private void capture(Shot shot) {
+        if (yuv != null) {
+            burst(shot);
+            return;
+        }
         CameraCaptureSession s = session;
         CameraDevice d = device;
         ImageReader r = still;
@@ -1213,6 +1294,240 @@ public class BlinkActivity extends Activity {
         } catch (CameraAccessException | IllegalStateException e) {
             pending.remove(shot);
             failed(shot);
+        }
+    }
+
+    // ---- the burst ----
+
+    /** How many frames, how long each and how bright, from what the camera's own metering chose for the scene. */
+    private void plan(Shot shot) {
+        int[] caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        Range<Integer> isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        Range<Long> timeRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        boolean manual = !shot.lamp && caps != null && contains(caps, CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+                && isoRange != null && timeRange != null;
+        if (!manual) {
+            // the flash fires once: one frame, its light measured by the camera
+            shot.expected = shot.lamp ? 1 : 4;
+            shot.gain = 1;
+            return;
+        }
+        long t = lastExposure;
+        int s = Math.max(1, lastIso);
+        int isoMin = isoRange.getLower(), isoMax = isoRange.getUpper();
+        // the longest a frame may last held in the hand (the back camera is stabilised)
+        long longest = Math.min(timeRange.getUpper(), front ? 50_000_000L : 66_666_666L);
+        double light = (double) t * s;
+        // half a stop under, given back after merging: what is bright keeps its detail
+        final double under = 1.41;
+        long et;
+        double iso;
+        int n;
+        if (s <= 400 && t <= longest) {
+            n = s <= 100 ? 3 : s <= 200 ? 4 : 6;
+            et = t;
+            iso = s / under;
+        } else {
+            // dim: the longest frames, the lowest sensitivity, more of them
+            n = s <= 1600 ? 6 : s <= 3200 ? 8 : 10;
+            // at night the camera's metering keeps it darker than the eye sees it
+            if (s >= 3200) light *= 1.4;
+            et = longest;
+            iso = light / under / et;
+        }
+        if (iso < isoMin) {
+            iso = isoMin;
+            et = (long) (light / under / isoMin);
+        }
+        et = Math.max(timeRange.getLower(), Math.min(longest, et));
+        int is = (int) Math.round(Math.max(isoMin, Math.min(isoMax, iso)));
+        shot.manual = true;
+        shot.expected = n;
+        shot.exposure = et;
+        shot.iso = is;
+        shot.gain = (float) Math.max(1.0, Math.min(4.0, light / ((double) et * is)));
+        Log.i(TAG, String.format(Locale.ROOT, "plan: metered 1/%.0f s ISO %d -> %d frames 1/%.0f s ISO %d, gain %.2f",
+                1e9 / t, s, n, 1e9 / et, is, shot.gain));
+    }
+
+    private void burst(Shot shot) {
+        CameraCaptureSession s = session;
+        CameraDevice d = device;
+        ImageReader r = yuv;
+        if (s == null || d == null || r == null) {
+            failed(shot);
+            return;
+        }
+        plan(shot);
+        shot.w = yuvSize.getWidth();
+        shot.h = yuvSize.getHeight();
+        shot.burst = Merge.begin(shot.w, shot.h);
+        if (shot.burst == 0) {
+            failed(shot);
+            return;
+        }
+        int[] nr = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+        int[] edge = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
+        try {
+            List<CaptureRequest> list = new ArrayList<>();
+            for (int i = 0; i < shot.expected; i++) {
+                CaptureRequest.Builder b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                b.addTarget(r.getSurface());
+                dress(b);
+                // the camera's own smoothing and sharpening are what wash the corners out: the merge does both, better
+                if (nr != null && contains(nr, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)) {
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL);
+                } else if (nr != null && contains(nr, CameraMetadata.NOISE_REDUCTION_MODE_OFF)) {
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF);
+                }
+                if (edge != null && contains(edge, CameraMetadata.EDGE_MODE_OFF)) {
+                    b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF);
+                }
+                b.set(CaptureRequest.CONTROL_AWB_LOCK, true);
+                if (shot.manual) {
+                    b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
+                    b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, shot.exposure);
+                    b.set(CaptureRequest.SENSOR_SENSITIVITY, shot.iso);
+                    b.set(CaptureRequest.SENSOR_FRAME_DURATION, Math.max(shot.exposure, yuvFrame));
+                }
+                list.add(b.build());
+            }
+            bursts.add(shot);
+            s.captureBurst(list, new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureFailed(CameraCaptureSession cs, CaptureRequest req, CaptureFailure f) {
+                    mh.post(() -> {
+                        shot.lost++;
+                        check(shot);
+                    });
+                }
+
+                @Override
+                public void onCaptureSequenceCompleted(CameraCaptureSession cs, int id, long frame) {
+                    done(shot);
+                }
+
+                @Override
+                public void onCaptureSequenceAborted(CameraCaptureSession cs, int id) {
+                    mh.post(() -> {
+                        shot.lost = shot.expected - shot.got;
+                        check(shot);
+                    });
+                    done(shot);
+                }
+            }, bg);
+        } catch (CameraAccessException | IllegalStateException e) {
+            bursts.remove(shot);
+            Merge.free(shot.burst);
+            failed(shot);
+        }
+    }
+
+    /** A frame of a burst (on the merge thread): handed to the core, which copies it, and the image given back. */
+    private void onFrame(ImageReader reader) {
+        Image img;
+        try {
+            img = reader.acquireNextImage();
+        } catch (IllegalStateException e) {
+            return;
+        }
+        if (img == null) return;
+        Shot s = bursts.peek();
+        try {
+            if (s != null) {
+                Image.Plane[] p = img.getPlanes();
+                if (Merge.add(s.burst, p[0].getBuffer(), p[0].getRowStride(), p[1].getBuffer(), p[2].getBuffer(), p[1].getRowStride(), p[1].getPixelStride())) {
+                    s.got++;
+                } else {
+                    s.lost++;
+                }
+            }
+        } finally {
+            img.close();
+        }
+        if (s != null) check(s);
+    }
+
+    /** Once every frame of a burst came or was lost, it goes to be developed. */
+    private void check(Shot s) {
+        if (s.handed || s.got + s.lost < s.expected) return;
+        s.handed = true;
+        bursts.remove(s);
+        dh.post(() -> develop(s));
+    }
+
+    /** On the develop thread: merged, developed, encoded and saved; the corner shows it. */
+    private void develop(Shot s) {
+        long t0 = SystemClock.uptimeMillis();
+        int mirror = s.mirror ? (s.turn % 180 == 0 ? 1 : 2) : 0;
+        try {
+            if (s.got == 0 || !Merge.finish(s.burst, s.gain, 0.5f, 1.0f, mirror)) {
+                ui.post(() -> say("The photo was not taken"));
+                return;
+            }
+            long t1 = SystemClock.uptimeMillis();
+            byte[] bytes = null;
+            if (heicOk) {
+                File tmp = new File(getCacheDir(), "shot-" + s.time + ".heic");
+                try {
+                    Heic.encode(s.burst, s.w, s.h, s.turn, 92, tmp);
+                    bytes = Files.readAllBytes(tmp.toPath());
+                    s.format = ImageFormat.HEIC;
+                } catch (Exception e) {
+                    Log.w(TAG, "HEIC failed, a JPEG instead", e);
+                } finally {
+                    tmp.delete();
+                }
+            }
+            if (bytes == null) {
+                bytes = jpeg(s);
+                s.format = ImageFormat.JPEG;
+            }
+            long t2 = SystemClock.uptimeMillis();
+            s.mirror = false;
+            Uri uri = save(bytes, s);
+            Bitmap small = getContentResolver().loadThumbnail(uri, new Size(dp(54) * 2, dp(54) * 2), null);
+            String mime = s.format == ImageFormat.HEIC ? "image/heic" : "image/jpeg";
+            ui.post(() -> showThumb(uri, mime, small));
+            Log.i(TAG, Merge.report(s.burst) + "; finish " + (t1 - t0) + " ms, encode " + (t2 - t1) + " ms, "
+                    + bytes.length / 1024 + " KB " + (s.format == ImageFormat.HEIC ? "HEIC" : "JPEG") + ", shutter to saved " + (System.currentTimeMillis() - s.time) + " ms");
+        } catch (Exception e) {
+            Log.w(TAG, "develop", e);
+            ui.post(() -> say("The photo could not be saved"));
+        } finally {
+            Merge.free(s.burst);
+            s.burst = 0;
+        }
+    }
+
+    /** The developed picture as a JPEG (when the phone cannot make HEIC), turned upright by its EXIF. */
+    private byte[] jpeg(Shot s) throws IOException {
+        int w = s.w, h = s.h;
+        ByteBuffer nv21 = ByteBuffer.allocateDirect(w * h * 3 / 2);
+        ByteBuffer y = nv21.duplicate();
+        nv21.position(w * h);
+        ByteBuffer v = nv21.slice();
+        nv21.position(w * h + 1);
+        ByteBuffer u = nv21.slice();
+        nv21.position(0);
+        if (!Merge.write(s.burst, y, w, u, v, w, 2)) throw new IOException("no picture");
+        byte[] raw = new byte[w * h * 3 / 2];
+        nv21.get(raw);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(w * h / 3);
+        new YuvImage(raw, ImageFormat.NV21, w, h, null).compressToJpeg(new Rect(0, 0, w, h), 94, out);
+        File tmp = new File(getCacheDir(), "shot-" + s.time + ".jpg");
+        try {
+            try (OutputStream o = new FileOutputStream(tmp)) {
+                out.writeTo(o);
+            }
+            ExifInterface exif = new ExifInterface(tmp);
+            int o = s.turn == 90 ? ExifInterface.ORIENTATION_ROTATE_90 : s.turn == 180 ? ExifInterface.ORIENTATION_ROTATE_180
+                    : s.turn == 270 ? ExifInterface.ORIENTATION_ROTATE_270 : ExifInterface.ORIENTATION_NORMAL;
+            exif.setAttribute(ExifInterface.TAG_ORIENTATION, Integer.toString(o));
+            exif.saveAttributes();
+            return Files.readAllBytes(tmp.toPath());
+        } finally {
+            tmp.delete();
         }
     }
 
@@ -1433,6 +1748,9 @@ public class BlinkActivity extends Activity {
     @Override
     protected void onDestroy() {
         sound.release();
+        // a photo still being developed is finished first
+        mergeThread.quitSafely();
+        developThread.quitSafely();
         super.onDestroy();
     }
 
