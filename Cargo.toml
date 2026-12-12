@@ -3,7 +3,7 @@ name = "memrium-blink"
 version = "0.1.0"
 edition = "2021"
 description = "Memrium Blink: a camera app with hand-gesture reactions, background blur, studio light, noise reduction and FSR upscaling, on the graphics card."
-license = "MIT"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/Supchik22/memrium-blink"
 
 [[bin]]
