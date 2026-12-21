@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="icon-dark.png">
+    <img src="icon.png" width="128" height="128" alt="Memrium Blink">
+  </picture>
+</p>
+
 # Memrium Blink
 
 A camera app: the picture goes straight to the graphics card, with hand-gesture reactions (MediaPipe hand models), background blur and studio light (a person-segmentation network), temporal noise reduction, picture improvement and FSR upscaling. The camera comes through the XDG camera portal and PipeWire, or V4L2 directly.
